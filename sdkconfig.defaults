@@ -1,0 +1,131 @@
+# ============================================================
+# H-500 RS422 Emergency Call System
+# Base sdkconfig for all targets
+# Aligned with xiaozhi-esp32 @atk-dnesp32s3-box
+# ============================================================
+
+# ---------- Compiler Optimization ----------
+CONFIG_COMPILER_OPTIMIZATION_SIZE=y
+# Aligned: xiaozhi enables C++ exceptions (pool 1024 bytes) so mixed
+# C/C++ components / future code paths keep working.
+CONFIG_COMPILER_CXX_EXCEPTIONS=y
+CONFIG_COMPILER_CXX_EXCEPTIONS_EMG_POOL_SIZE=1024
+CONFIG_NEWLIB_NANO_FORMAT=y
+
+# ---------- Bootloader ----------
+CONFIG_BOOTLOADER_COMPILER_OPTIMIZATION_PERF=y
+# Aligned: bootloader is fully silent + max boot speed on production HW.
+CONFIG_BOOTLOADER_LOG_LEVEL_NONE=y
+# Aligned: skip signature validate (deep sleep / power on / always) so the
+# 9-second bootloader WDT window below does not get eaten by verify steps.
+CONFIG_BOOTLOADER_SKIP_VALIDATE_IN_DEEP_SLEEP=y
+CONFIG_BOOTLOADER_SKIP_VALIDATE_ON_POWER_ON=y
+CONFIG_BOOTLOADER_SKIP_VALIDATE_ALWAYS=y
+# Aligned: VDD_SDIO 1.9V boost — required for ESP32-S3 stability with PSRAM.
+CONFIG_BOOTLOADER_VDDSDIO_BOOST_1_9V=y
+# Aligned: enable BL WDT so if bootloader itself wedges (e.g. flash probe
+# glitch), the chip auto-recovers after 9s instead of staying dead.
+CONFIG_BOOTLOADER_WDT_ENABLE=y
+CONFIG_BOOTLOADER_WDT_TIME_MS=9000
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+
+# ---------- Partition Table ----------
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+CONFIG_PARTITION_TABLE_OFFSET=0x8000
+
+# ---------- FreeRTOS ----------
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+# Aligned: TASK_WDT (10s) + check idle tasks.
+CONFIG_ESP_TASK_WDT_EN=y
+CONFIG_ESP_TASK_WDT_INIT=y
+CONFIG_ESP_TASK_WDT_TIMEOUT_S=10
+CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU0=y
+CONFIG_ESP_TASK_WDT_PANIC=y   /* [SUPV-S2-0920] 复位链牙齿: supervisor 停喂/force_reset 饿 IDLE → panic 复位+coredump */
+# CPU1 IDLE monitor disabled: aud_in task runs pin-to-pin on CPU1 reading PDM
+# and starves IDLE1, tripping the WDT spuriously. Re-enable once aud_in yields
+# more (e.g. longer block wait or explicit vTaskDelay) instead of busy looping.
+# CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU1 is not set
+CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y
+CONFIG_FREERTOS_USE_STATS_FORMATTING_FUNCTIONS=y
+# Aligned: 100 Hz tick (was 1000) — matches xiaozhi and avoids starving the
+# I2S / UART DMA ISRs with 1ms scheduler preemption noise.
+CONFIG_FREERTOS_HZ=1000
+
+# ---------- UART ----------
+# Aligned: keep UART ISR in IRAM — matches xiaozhi fix for ML307 FIFO overflow
+# and also protects H500's high-baud RS422 stream under flash IR pressure.
+CONFIG_UART_ISR_IN_IRAM=y
+# [AR-26-0928] UHCI TX-done ISR handler in IRAM: TX path (grant-only DE window +
+# B2/B3 gates) must not stall while NVS writes briefly disable flash cache.
+# Callback s_uhci_tx_done_cb already IRAM_ATTR, user_ctx=NULL — only this bit was
+# missing. UHCI_ISR_CACHE_SAFE left off for now (needs internal-RAM driver objects).
+CONFIG_UHCI_ISR_HANDLER_IN_IRAM=y
+
+# ---------- I2S ----------
+CONFIG_I2S_ISR_IRAM_SAFE=y
+
+# ---------- Flash ----------
+CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
+
+# ---------- System / Power ----------
+# Aligned: brownout interrupt enabled — critical for industrial 24V bus where
+# master cable plug/unplug causes transient VCC drops.
+CONFIG_ESP_SYSTEM_BROWNOUT_INTR=y
+CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=4096
+# [ECO-E2-0916] esp_pm for ECO gated-state CPU downclock (eco_mgr 240→40MHz).
+# NO tickless/light-sleep: UART must stay listening (S04:104 PING 10ms reply
+# contract); PM spinlock overhead is negligible vs aec 5.2ms/20ms budget.
+CONFIG_PM_ENABLE=y
+# [STACK-ALIGN-0916] S05:61 "stack canary": 溢出当场 abort 抓现场而非踩内存
+CONFIG_COMPILER_STACK_CHECK_MODE_NORM=y
+
+# ---------- Memory ----------
+# Aligned with xiaozhi (sdkconfig#L1719): keep functions in IRAM by NOT placing
+# them into flash. Correct symbol is HEAP_PLACE_FUNCTION_INTO_FLASH (not _INTO_IRAM).
+CONFIG_HEAP_PLACE_FUNCTION_INTO_FLASH=n
+
+# ---------- NVS ----------
+CONFIG_NVS_ENCRYPTION=n
+
+# ---------- mbedTLS (aligned baseline, only kicks in if TLS/WiFi is used) ----
+# Aligned with xiaozhi defaults: dynamic TLS buffers + no peer cert keep +
+# external mem alloc (routes big TLS structs into PSRAM once SPIRAM is on).
+CONFIG_MBEDTLS_DYNAMIC_BUFFER=y
+CONFIG_MBEDTLS_SSL_KEEP_PEER_CERTIFICATE=n
+# Aligned: fix ESP_SSL error seen in xiaozhi — disable renegotiation.
+CONFIG_MBEDTLS_SSL_RENEGOTIATION=n
+
+# ---------- WiFi (H500 supports WiFi for AP provisioning + HTTPS OTA) ----------
+# Aligned with xiaozhi defaults — tuned to reduce memory usage on ESP32-S3.
+# H500 uses WiFi for: initial AP config page, OTA firmware download, and
+# optional remote diagnostics — NOT for the RS422 real-time call stream.
+CONFIG_ESP_WIFI_IRAM_OPT=n
+CONFIG_ESP_WIFI_RX_IRAM_OPT=n
+CONFIG_ESP_WIFI_DYNAMIC_RX_MGMT_BUFFER=y
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=6
+CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=8
+CONFIG_ESP_WIFI_ENTERPRISE_SUPPORT=n
+
+# ---------- HTTP Server (WiFi AP config page + OTA) ----------
+CONFIG_HTTPD_MAX_REQ_HDR_LEN=2048
+CONFIG_HTTPD_MAX_URI_LEN=2048
+
+# ---------- Diagnostics (F3 voltage monitor + terminal detect) ----------
+# Mirrors main/Kconfig.projbuild "Diagnostics Configuration" menu so the
+# CONFIG_H500_* macros are generated without a manual menuconfig pass.
+CONFIG_H500_VOLTAGE_SAMPLE_WINDOW=10
+CONFIG_H500_VOLTAGE_UV_PCT=15
+CONFIG_H500_VOLTAGE_OV_PCT=15
+CONFIG_H500_VOLTAGE_HYST_PCT=5
+CONFIG_H500_TERMINAL_DETECT_TIMEOUT_MS=3000
+
+# ---------- AI Trigger ([DSCNN-LAND-0929] DS-CNN 上位; WW 桥退役可回退) ----------
+CONFIG_H500_ENABLE_AI=y
+# esp-sr 组件自带 wn9s_nihaoxiaozhi("你好小智") 作 EVENT.SCREAM 触发源,
+# 链路验证车: 检测→pre-roll 冻结→上报→主机确认。⚠ 非 AAI-006 TFLM 合同实现。
+# idf.py flash 会自动把选中模型打包 srmodels.bin 烧进 model 分区。
+# CONFIG_H500_ENABLE_WAKEWORD is not set
+CONFIG_SR_WN_WN9S_NIHAOXIAOZHI=y
+# [COREDUMP-0916] S05:189 supervisor S4 动作链前置 — panic 现场转存 flash
+CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y

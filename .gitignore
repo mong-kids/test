@@ -1,0 +1,21 @@
+# ESP-IDF build output and managed dependency downloads
+/build/
+/build_*/
+/managed_components/
+
+# Local IDE and operating-system files
+/.vscode/
+/.idea/
+/.clangd
+/.devcontainer/
+.DS_Store
+Thumbs.db
+
+# Local logs, recordings and temporary files
+*.log
+/log.h500.*.txt
+/mic_raw*.wav
+/mic48_raw*.wav
+/sdkconfig.old
+__pycache__/
+*.pyc

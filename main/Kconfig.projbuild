@@ -1,0 +1,545 @@
+menu "H-500 RS422 Emergency Call System"
+
+# ---------- Feature Toggles ----------
+menu "Feature Toggles"
+
+config H500_ENABLE_AEC
+    bool "Enable AEC + AGC (Echo Cancellation + Auto Gain Control via ESP-SR)"
+    default y
+    depends on IDF_TARGET_ESP32S3
+    help
+        Enable ESP-SR Acoustic Echo Cancellation (AEC) + Digital Auto Gain
+        Control (AGC) for full-duplex intercom audio.
+        - AEC: Removes speaker echo from mic signal (DL ref + UL mic → cleaned
+          UL). ESP-SR aec_create(AEC_MODE_VOIP_HIGH_PERF), filter_length=4
+          (~128ms adaptive filter), chunksize=512 (32ms @ 16kHz).
+          Requires speaker reference feed via h500_aec_feed_reference().
+        - AGC: Two-stage L1 slow leveler + L2 peak limiter, target -6 dBFS.
+        Resolves "loopback/对讲巨大回音" + "录音音量小" issues.
+        Requires PSRAM for AEC internal state (adaptive filter taps).
+
+        [AEC-TUNE-0918] 交付态默认开启 —— AFE-03 / S06:141(单讲 ERLE≥20dB) /
+        AA-A01 为发布门禁, 不可关闭交付。2026-09-18 曾据三对照实验定案
+        "默认关闭"([AEC-OFF-0918]), 后依规格回退: 当时"开 AEC 更响更啸"的
+        根因是**台架无 render 侧**(从机喇叭未接) —— AEC 参考与回声之间隔着
+        主机侧未知播放缓冲, 固定 Z 对不上; 残余 e=d−y 在 y 与 d 不相关时
+        E[e²]=E[d²]+E[y²] > E[d²], 更响属台架不合规的必然后果, 非算法被证伪。
+        调参路线 (按序, 跳步即盲调):
+        ① 台架闭合回声路径: 接从机喇叭(真机形态 从机喇叭→从机mic), 主机
+          喇叭移远或关小(避免二级环路污染 ERLE);
+        ② 用 beep/短促 DL 激励跑 [AEC-DLY] 探针测回路延时 N (连续语音下
+          探针 0 样本, 必须突发沿; 长期按 AFE-03"连续延时估计"改 MLS/chirp
+          + 互相关);
+        ③ 按实测 N 设 H500_AEC_REF_DELAY_MS: 约束 Z ≤ N 且 N−Z ≤ 128ms
+          (filter_length=4 跨度), 取值靠 N 的下界而非均值;
+        ④ 验收判据: 开 AEC 后 UL 电平应**下降** —— 更响=未对齐;
+        ⑤ 同素材 A/B 定量: AEC-off 构建录原始回声 E0, AEC-on 录残余 E1,
+          ERLE=E0−E1 ≥ 20dB (AA-A01, 3s 收敛后, 喇叭 60/75/85dBA);
+        ⑥ 长期: AFE-03"连续延时估计" + S06:311 ref_delay_samples 运行时键
+          (−640..+640) 迁移。
+        注意: NS/AGC 因 depends on 随本项启停; 其 NS 冷启动(首会话炸裂)
+        需另行修复(warmup 预热 ns_process), 调参期建议 NS_AGC=n 隔离变量。
+
+config H500_ENABLE_NS_AGC
+    bool "Enable standalone NS + AGC (AFE-04/05 via sync API)"
+    default y
+    depends on H500_ENABLE_AEC
+    help
+        [NS-AGC-0917] AFE-04(NS) + AFE-05(AGC -20dBFS/18dB/limiter)
+        via sync blocking API, no async framework needed. n=fixed gain.
+
+config H500_AEC_REF_DELAY_MS
+    int "AEC reference alignment delay (ms)"
+    default 48
+    range 0 256
+    help
+        [REF-DLY-0917] AEC 参考延迟对齐深度 — 播放链 (ringbuf 预填 80ms +
+        DMA/DAC/amp/声学/mic/resample) 使参考数字点领先实际回声, [AEC-DLY]
+        探针实测 103~170ms。会话激活时 ref 环预填等量静音使参考与回声
+        对齐 (S06:141 delay alignment <1 帧的达标路径)。0=关闭对齐。
+        [REF-DLY2-0918] Z 必须取 N 的下界而非均值: Z>N 时回声源落在参考窗
+        的"未来"侧, 非因果, 结构上不可能抵消。0918 台架复测 N_true≈63~68ms
+        ([DLY-STAT] 读数 87.8ms − 探针整帧偏差 ~20ms), 故定案 48ms;
+        [DLY-STAT] 的 low_run 告警会在读数连续低于 Z+25ms 时提示越界。
+        [REF-DLY2-0917] 取实测下界 (96≈103−余量) 而非均值: 恒有 Z≤N —
+        Z>N 时回声源非因果(滤波器参考窗未来侧), 结构上不可能抵消;
+        N−Z 必须 ≤ filter 跨度 128ms (filter_length=4×chunksize 512)。
+        上限 127ms (ref 环 4096 半长), 超限编译期 #error。
+
+config H500_AGC_FIXED_GAIN
+    int "AGC bypass fixed gain (x, anti-howling)"
+    default 4
+    range 0 16
+    help
+        [HOWL-0910] H500_AGC_BYPASS=1 时实际生效的固定增益档。
+        环路增益 = 固定增益 × AEC 残余 × 声学路径。8x 起啸 → 默认降 4x
+        (−6dB 退出啸叫临界)。0 = 纯直通。台架调参: 起啸就减, 声小就加;
+        若 4x 仍啸, 优先查主机播放音量与 AEC 参考对齐, 不要继续压增益。
+
+config H500_ENABLE_AI
+    bool "Enable AI Emergency Detection (TFLite Micro)"
+    default n
+    depends on IDF_TARGET_ESP32S3
+    help
+        Enable AI emergency detection using TFLite Micro model.
+        Model file must be provided by Korean team.
+
+config H500_ENABLE_WAKEWORD
+    bool "Enable WakeWord Bridge (esp-sr WakeNet → AI chain bring-up)"
+    default y
+    depends on IDF_TARGET_ESP32S3
+    select SR_WN_WN9S_NIHAOXIAOZHI
+    help
+        [WW-BRIDGE-0922] AI 链路验证车: 用 esp-sr 组件自带 wn9s_nihaoxiaozhi
+        ("你好小智") 唤醒模型作为 EVENT.SCREAM 触发源, 打通
+        检测→pre-roll 冻结→事件上报→主机确认 全链。
+        ⚠ 非 AAI-006 合同实现 (TFLM+DS-CNN): 触发源为闭源 WakeNet,
+        score 为 0.90 占位。自有模型就绪后在 ai_detector 内替换触发源,
+        下游 (冻结/组帧/上报/状态机) 零改动。ECO 常开功耗另案 (E3/HIL)。
+
+config H500_WAKEWORD_STACK
+    int "ai_wake Task Stack Size (bytes)"
+    default 8192
+    range 4096 32768
+    depends on H500_ENABLE_WAKEWORD
+
+config H500_ENABLE_DEBUG_LEDS
+    bool "Enable Status LEDs"
+    default y
+    help
+        Enable dual-LED status indication.
+
+config H500_AUDIO_SENTRY
+    bool "Enable ECO always-on audio sentry (interference flight recorder)"
+    default y
+    help
+        [SENTRY-0928] REQ-029 音频哨兵: ECO 常开帧能量基线+事件记录 (L0 常开
+        ~0.02% CPU, L1/L2 仅事件期)。纯诊断不进判决链, 经 STATUS.COUNTERS
+        page 3 查询型带出 + 串口 [SENTRY] 行。判据见 sentry_mgr.c 头注。
+
+config H500_LOG_PROBES
+    bool "Enable per-second audio/bus probes (RX/DL-PROBE, UL-FPS, POST-DT)"
+    default n
+    help
+        [QUIET-0915] 排查期高频探针, 默认关闭防刷屏。开启后打印:
+        [RX-PROBE](rx_task 每秒), [DL-PROBE](output_task 每秒),
+        [UL-FPS](输入任务每秒), [POST-DT](每100帧)。会话级一次性摘要
+        ([FDX-STATS]/OPEN/CLOSE)不受此开关影响, 常开。
+
+config H500_BOOT_TESTS
+    bool "Run unit tests at every boot (dev/bench only)"
+    default n
+    help
+        [BOOT-TESTS-0916] 默认关。规格定位核查结论: 黄金向量是 host/CI
+        合并门禁 (S05:38 "host test 전부 PASS" + S05:103 CI jobs),
+        从未要求设备每次开机执行; 规格唯一的开机自检是 S11:473 OTA
+        新固件首启 ≤30s 功能性 self-test (已由 ota_mgr 实现)。
+        测试代码仍默认编译 (CMake H500_BUILD_TESTS, 门禁覆盖);
+        需要上机验证测试时勾选本项。
+
+config H500_ENABLE_ECO
+    bool "Enable ECO-LISTEN E1 peripheral gating"
+    default y
+    help
+        [ECO-E1-0915] v1.5.4 S03/S05/S08 ECO-LISTEN 第一期: IDLE 类状态
+        (ID_WAIT/ID_READY/IDLE/ECO_PENDING) 空闲 H500_ECO_ENTER_DELAY_MS
+        后依次门控 功放→WiFi→LED1→I2S1 输出 (《ECO-LISTEN设计方案》§4.2)。
+        RS422 RX 与 24V 透传不断电; 轻睡眠(E2)/mic 占空比(E3) 为后续批次。
+
+config H500_ECO_ENTER_DELAY_MS
+    int "ECO enter delay after last unicast activity (ms)"
+    default 30000
+    range 5000 600000
+    help
+        [ECO-E1-0915] 进入 ECO 门控前的空闲时长 (单播命令/状态迁移刷新)。
+        广播帧 (EVENT.GRANT sweep/DISCOVER) 不刷新 —— 空闲 sweep 不得
+        阻止 ECO 进入 (设计方案 §4.5)。
+
+config H500_ECO_CPU_FREQ_MHZ
+    int "ECO gated-state CPU frequency (MHz)"
+    default 80
+    range 10 240
+    help
+        [ECO-E2-0916] ECO 门控态 CPU 降频目标 (esp_pm_configure min=max=
+        本值, 不开 light sleep)。门控退出立即恢复 240MHz。
+        **必须 ≥80**: S3 的 240/160/80 档 APB 恒 80MHz, 而 40/20 档会把
+        APB 一并拉低 —— I2S0 PDM/UART 等外设时钟按 APB=80 配置分频,
+        APB<80 即断流 (0916 上机实测: 40MHz 档 mic DMA 全超时,
+        [DMA-RECOVERY] 循环重启)。240↔80 切换 APB 不动, I2S 零影响。
+        80MHz WAITI 22.0mA vs 40MHz 18.8mA (datasheet 表4-7 外设时钟开),
+        差 ~3mA@3.3V ≈ 24V 入口 <1mA, 余量仍 >5×。
+        依据: v1.5.4 §6.1 只锁数字(≤50mA+检测保持)不限手段; 轻睡眠被
+        S04:104 PING 10ms 应答时限 × 现网主机 PING 无重试 (8s 判
+        offline) 否决 (设计方案 §9)。
+
+config H500_ENABLE_SUPERVISOR
+    bool "Enable supervisor (S2: sole feeder + action chain)"
+    default y
+    help
+        [SUPV-S1-0916→S2-0920] S05:189 supervisor_task 契约 (c0/prio8/
+        100ms, heartbeat array)。S2: supervisor 注册 TWDT 成为唯一喂狗者
+        (全 CRITICAL 心跳新鲜才 reset), main_loop 退订改被检查; CRITICAL
+        stale 300ms 确认 → 动作链 (EMERG 快照 → amp off + UL_DE 拉低
+        (PTI-D03) → force_reset 饿 IDLE0 → TWDT PANIC 复位+coredump)。
+        须配合 CONFIG_ESP_TASK_WDT_PANIC=y (复位链牙齿)。事件驱动任务
+        (rs422_tx/evt_tx/btn) 属空闲挂起型, 待 S3 有限超时唤醒改造后纳入
+        (btn 实测为 timer+queue, 非设计稿假设的 20ms poll)。
+        回退: n 时 supervisor 不创建, main_loop 恢复自喂 (行为与 S1 前一致)。
+
+config H500_SUPV_INJECT_STALE_HB
+    int "Supervisor fault-injection: heartbeat id to starve (test builds)"
+    default -1
+    depends on H500_ENABLE_SUPERVISOR
+    help
+        [SUPV-S2-0920] 故障注入钩子 (设计方案 §7-2): touch 命中该 id 即
+        跳写 → 人为制造 stale, 验证 300ms 确认 → EMERG → safe(amp/de off)
+        → TWDT PANIC 复位 → coredump 全链。id: 0=main_loop 1=rs422_rx
+        2=aud_in 3=aud_out。default -1 = 关闭 (生产行为不受影响)。
+
+config H500_ENABLE_AUDIO_LOOPBACK_TEST
+    bool "Enable Audio Loopback Diagnostics"
+    default y
+    help
+        Include FFT + RMS audio loopback test code (F8/F9).
+
+config H500_ENABLE_WIFI
+    bool "Enable WiFi (STA for OTA upgrade)"
+    default y
+    depends on IDF_TARGET_ESP32S3
+    help
+        Enable WiFi STA service. Used for firmware OTA download
+        (and optional remote diagnostics), NOT for the RS-422
+        real-time call stream.
+
+config H500_ENABLE_WIFI_OTA
+    bool "Enable WiFi OTA upgrade (HTTP firmware download)"
+    default y
+    depends on H500_ENABLE_WIFI
+    help
+        Enable the WiFi OTA manager: downloads a firmware image
+        over HTTP(S) and writes it to the next OTA partition.
+
+endmenu
+
+# ---------- RS-422 Communication ----------
+menu "RS-422 Communication"
+
+# [LEGACY-CLEAN 0910] 旧波特率 choice 菜单已删除 (v1.4.4 Legacy delta:
+# 921600=REPLACED、"115200 Production 1.6km"=过时表述)。运行时波特率
+# 唯一权威 = h5xx_config.h H500_BAUD_DEFAULT(230400, REQ-009);
+# 115200 仅 service 降级 (CONFIG 通路 cfg baud 两阶段切换)。
+
+config H500_UART_RX_BUF_SIZE
+    int "UART RX Buffer Size (bytes)"
+    default 2048
+    range 512 8192
+
+config H500_UART_TX_BUF_SIZE
+    int "UART TX Buffer Size (bytes)"
+    default 1024
+    range 256 4096
+
+config H500_FRAME_RETRANS_MAX
+    int "Max Frame Retransmission Attempts"
+    default 3
+    range 0 10
+
+config H500_FRAME_TIMEOUT_MS
+    int "Frame ACK Timeout (ms)"
+    default 500
+    range 100 5000
+
+endmenu
+
+# ---------- Audio Configuration ----------
+menu "Audio Configuration"
+
+config H500_AUDIO_INPUT_SAMPLE_RATE
+    int "I2S Input Sample Rate (Hz)"
+    default 48000
+    range 8000 96000
+
+config H500_MIC_FIR_PHONE_TEST
+    bool "Experimental 48k-to-16k FIR for live phone A/B comparison"
+    depends on H500_AUDIO_INPUT_SAMPLE_RATE = 48000 && H500_AUDIO_CODEC_SAMPLE_RATE = 16000
+    default n
+    help
+        Bypasses only the microphone Espressif resampler, using a fixed low-pass
+        FIR decimator instead. Normal calls, NS/AGC, ADPCM and RS422 remain active.
+        Disable for A comparison with the original resampler at the same 48k rate.
+        Test only: does not fix or isolate the PDM hardware acquisition stage.
+
+config H500_AUDIO_OUTPUT_SAMPLE_RATE
+    int "I2S Output Sample Rate (Hz)"
+    default 48000
+    range 8000 96000
+
+config H500_AUDIO_CODEC_SAMPLE_RATE
+    int "ADPCM Codec Sample Rate (Hz)"
+    default 16000
+    range 8000 48000
+
+config H500_AUDIO_FRAME_MS
+    int "Audio Frame Duration (ms)"
+    default 20
+    range 4 40
+    help
+        Each ADPCM frame duration.
+        L1 v1.4.4: 20ms = 320 samples @ 16kHz = 160 bytes ADPCM + 10B header = 170B payload
+
+config H500_AUDIO_TX_QUEUE_DEPTH
+    int "Audio TX Queue Depth (frames)"
+    default 30
+    range 8 128
+
+config H500_AUDIO_RX_QUEUE_DEPTH
+    int "Audio RX Queue Depth (frames)"
+    default 30
+    range 8 128
+
+config H500_AUDIO_DEFAULT_VOLUME
+    int "Default Speaker Volume (0-100)"
+    default 20
+    range 0 100
+
+config H500_AUDIO_DIAG
+    bool "Enable audio diagnostics (RMS/L-R/corr/DC 1s report)"
+    default n
+    help
+        Enable audio采集自检诊断: 1s 周期打印 mono rms/win_peak/acc_peak、
+        L/R 分离 rms/dc、mix_dc、L/R 互相关 corr%。关闭后相关代码经条件编译移除，
+        避免 int64 乘除法与 sqrtf 影响实时音频路径执行效率。
+
+endmenu
+
+# ---------- Threading ----------
+menu "Thread / Task Configuration"
+
+config H500_AUDIO_INPUT_STACK
+    int "audio_input Task Stack Size (bytes)"
+    default 6144   # [STACK-ALIGN-0916] 实测会话峰值已用 4372B (AEC 深链, close 场景 n=898), 6144 余 29%
+    range 4096 32768
+
+config H500_AUDIO_OUTPUT_STACK
+    int "audio_output Task Stack Size (bytes)"
+    default 4096   # [STACK-ALIGN-0916] 实测会话峰值仅用 1644B (DL 链走静态缓冲), 4096 余 60%
+    range 2048 16384
+
+config H500_RS422_TX_STACK
+    int "rs422_tx Task Stack Size (bytes)"
+    default 3072
+    range 1024 8192
+
+config H500_RS422_RX_STACK
+    int "rs422_rx Task Stack Size (bytes)"
+    default 4096   # Allow stack headroom for cached-response replay and frame encoding.
+    range 1024 8192
+
+config H500_MAIN_LOOP_STACK
+    int "main_loop Task Stack Size (bytes)"
+    default 4096
+    range 2048 16384
+
+config H500_AI_INFER_STACK
+    int "ai_infer Task Stack Size (bytes)"
+    default 12288
+    range 4096 32768
+    depends on H500_ENABLE_AI
+    help
+        [DSCNN-LAND-0929] TFLM C++ invoke 调用链深于 wakenet, 8192 紧张,
+        默认上调 12288 (实测 hwm 后回调)。
+
+config H500_DSCNN_ARENA_KB
+    int "DS-CNN TFLM tensor arena size (KiB)"
+    default 512
+    range 128 768
+    depends on H500_ENABLE_AI
+    help
+        [DSCNN-LAND-0929] NAI-04 预算上限 768KiB。DS-CNN v0.1 (42K 参数,
+        conv0 激活 96x40x48 int8 ≈ 184KB) 预估 300-400KB, 默认 512 留裕量。
+        PSRAM heap_caps 分配; 实际占用开机日志留痕 (arena_used_bytes),
+        回归判据 = used ≤ 768KiB。
+
+config H500_AI_TRIGGER_PERMILLE
+    int "DS-CNN trigger threshold (permille)"
+    default 900
+    range 500 999
+    depends on H500_ENABLE_AI
+    help
+        [DSCNN-LAND-0929] AAI-06 0.90 种子值 (千分制)。MAI-06 量产阈值
+        须站点 ROC/DET + CCB 签批 (COMMENT-007), 调参仅限 evaluation。
+
+config H500_AI_CONSEC_WINDOWS
+    int "DS-CNN consecutive trigger windows"
+    default 3
+    range 1 5
+    depends on H500_ENABLE_AI
+    help
+        [DSCNN-LAND-0929] AAI-06 连续窗判决: 连续 N 窗 (0.48s hop) 触发类
+        概率均 ≥ 阈值才触发 (时序保险, eval_far.py 同口径实测 FAR 用)。
+
+config H500_AI_DEBUG_WINDOW
+    bool "DS-CNN per-window score debug print"
+    default n
+    depends on H500_ENABLE_AI
+    help
+        [DSCNN-MEAS-0929] 测量版专用: 每 0.48s 打印一窗触发类分数+argmax,
+        用于"电脑播放音频→端到端灵敏度测量" (2 行/s 日志, 量产禁开)。
+
+config H500_AI_COOLDOWN_MS
+    int "DS-CNN trigger cooldown (ms)"
+    default 2000
+    range 500 10000
+    depends on H500_ENABLE_AI
+    help
+        [DSCNN-LAND-0929] 同类事件 2s 冷却 (AAI-06 §判决节律)。
+
+config H500_OTA_WORKER_STACK
+    int "ota_worker Task Stack Size (bytes)"
+    default 6144
+    range 2048 16384
+
+endmenu
+
+# ---------- Diagnostics ----------
+menu "Diagnostics Configuration"
+
+config H500_VOLTAGE_SAMPLE_WINDOW
+    int "Voltage Monitor Sliding Window Size"
+    default 10
+    range 4 64
+
+config H500_VOLTAGE_UV_PCT
+    int "Under-Voltage Threshold (% below nominal)"
+    default 15
+    range 1 50
+
+config H500_VOLTAGE_OV_PCT
+    int "Over-Voltage Threshold (% above nominal)"
+    default 15
+    range 1 50
+
+config H500_VOLTAGE_HYST_PCT
+    int "Voltage Hysteresis (% of nominal)"
+    default 5
+    range 1 25
+
+config H500_ADC_24V_UV_MV
+    int "24V Bus Under-Voltage Threshold (mV)"
+    default 21600
+    range 5000 30000
+    help
+        REQ-019: UV < 21.6V (normal 21.6-26.4V). Lower temporarily for
+        12V bench debug ([PWR-24V-0920b]); MUST restore 21600 for production.
+
+config H500_TERMINAL_DETECT_TIMEOUT_MS
+    int "Auto-Terminal Resistor Detect Timeout (ms)"
+    default 3000
+    range 1000 10000
+
+config H500_DISCOVERY_QUIET_MS
+    int "Discovery-quiet window before terminator close (ms)"
+    default 5000
+    range 0 60000
+
+endmenu
+
+# ---------- WiFi ----------
+menu "WiFi Configuration"
+    depends on H500_ENABLE_WIFI
+
+config H500_WIFI_SSID
+    string "Default STA SSID"
+    default ""
+    help
+        Default WiFi SSID used if no credentials are stored in NVS.
+        Leave empty to force provisioning through h500_wifi_set_credentials().
+
+config H500_WIFI_PASSWORD
+    string "Default STA Password"
+    default ""
+    help
+        Default WiFi password used if no credentials are stored in NVS.
+
+config H500_WIFI_MAX_RETRY
+    int "STA Max Reconnect Attempts"
+    default 5
+    range 0 20
+    help
+        Automatic reconnection attempts after unexpected disconnect.
+        0 disables auto-reconnect.
+
+config H500_WIFI_CONNECT_TIMEOUT_MS
+    int "STA Connect Wait Timeout (ms)"
+    default 30000
+    range 5000 120000
+    help
+        Timeout for reaching GOT_IP after starting connection.
+
+config H500_WIFI_OTA_STACK
+    int "WiFi OTA Task Stack Size (bytes)"
+    default 8192
+    range 4096 32768
+    depends on H500_ENABLE_WIFI_OTA
+    help
+        Stack for the async OTA download task (HTTP + OTA write).
+
+config H500_WIFI_OTA_HTTP_TIMEOUT_MS
+    int "WiFi OTA HTTP Timeout (ms)"
+    default 30000
+    range 5000 300000
+    depends on H500_ENABLE_WIFI_OTA
+
+endmenu
+
+# ---------- OTA ----------
+menu "OTA Configuration"
+
+config H500_OTA_BLOCK_SIZE
+    int "OTA Data Block Size (bytes)"
+    default 480
+    range 128 512
+    help
+        Must fit within a single RS-422 frame DATA area (max 512B).
+
+config H500_OTA_BLOCK_TIMEOUT_MS
+    int "OTA Block Timeout (ms)"
+    default 10000
+    range 1000 60000
+
+config H500_OTA_TOTAL_TIMEOUT_MS
+    int "OTA Total Timeout (ms)"
+    default 300000
+    range 60000 600000
+
+config H500_OTA_RAIL_MIN_MV
+    int "OTA Rail Gate Minimum Bus Voltage (mV)"
+    default 20000
+    range 5000 30000
+    help
+        BEGIN requires the 24V bus >= this value continuously for
+        H500_OTA_RAIL_STABLE_MS. Default 20V targets the DC24V bus;
+        lower temporarily for 12V bench debug ([PWR-24V-0920b]);
+        MUST restore 20000 for production.
+
+endmenu
+
+# ---------- Logging ----------
+menu "Logging"
+
+choice H500_LOG_MODE
+    prompt "Log Verbosity Mode"
+    default H500_LOG_MODE_DEBUG
+    help
+        Production: WARN+ERROR only, RS422 module keeps INFO.
+        Debug: All modules DEBUG.
+
+    config H500_LOG_MODE_PRODUCTION
+        bool "Production (WARN+ on most modules)"
+    config H500_LOG_MODE_DEBUG
+        bool "Debug (DEBUG on all modules)"
+endchoice
+
+endmenu
+
+endmenu

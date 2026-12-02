@@ -1,0 +1,41 @@
+## IDF Component Manager Manifest File
+# H-500 RS422 Emergency Call System
+dependencies:
+  # ESP-SR: AFE (AEC/NS/VAD) — optional, enabled via CONFIG_H500_ENABLE_AEC
+  # [ESPSR-246-0916] AFE-01 (S06:134) 规格精确锁版 ==2.4.6; AAI-D06 要求的
+  # AEC_MODE_FD_LOW_COST 全双工模式 2.1.5 无此枚举 (2.4.x 新增)。
+  espressif/esp-sr:
+    version: "2.4.6"
+    rules:
+      - if: "target in [esp32s3]"
+
+  # ESP-TFLite-Micro: AI inference engine — optional, enabled via CONFIG_H500_ENABLE_AI
+  # [TFLM-LOCK-0916] "*" → 1.3.7: 关闭 V3-A8 未锁指控。
+  # [TFLM-LOCK-0923] 规格 v1.4.4 §11 NAI-02/AAI-D07 明文: esp-tflite-micro==1.3.7
+  #   精确锁版 (exact lock, 非 ~), 且 binary/component hash 须记录
+  #   (dependencies.lock 生成时核对新 hash 并记台账)。
+  #   升版政策 (NAI-02): 新版本仅进 evaluation 分支; production 基线变更须
+  #   arena/latency/unsupported-op/binary-size 全部过关。
+  espressif/esp-tflite-micro:
+    version: "1.3.7"
+    rules:
+      - if: "target in [esp32s3]"
+
+  # [TFLM-LOCK-0923] NAI-02 同条: esp-nn==1.2.6 精确锁版。esp-tflite-micro
+  #   1.3.7 自身声明 esp-nn>=1.1.1 (registry 核实), 此处收窄钉死防漂移。
+  espressif/esp-nn:
+    version: "1.2.6"
+    rules:
+      - if: "target in [esp32s3]"
+
+  # ESP-DSP: FIR, FFT, SIMD-accelerated DSP for resampling & diagnostics
+  # [ESPSR-246-0916] esp-sr 2.4.6 depends on esp-dsp 1.8.0 (随 esp-sr 升级;
+  # 旧 ~1.6.0 是配合 esp-sr 2.1.5 的锁, 再往前 ~1.4.0 曾致 solving 失败).
+  espressif/esp-dsp:
+    version: "1.8.0"
+    rules:
+      - if: "target in [esp32s3, esp32p4]"
+
+  # Required IDF version
+  idf:
+    version: ">=5.4.0"

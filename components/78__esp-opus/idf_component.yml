@@ -1,0 +1,4 @@
+dependencies:
+  idf: '>=5.0'
+description: libopus SILK resampler subset for H-500 (ported from xiaozhi-esp32 78__esp-opus v1.0.5)
+license: MIT

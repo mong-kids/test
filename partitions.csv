@@ -1,0 +1,16 @@
+# ESP-IDF Partition Table for H-500
+# 16MB Flash, Dual-Bank OTA
+# Name,   Type, SubType, Offset,  Size,   Flags
+nvs,      data, nvs,     0x9000,   0x4000,
+otadata,  data, ota,     0xd000,   0x2000,
+phy_init, data, phy,     0xf000,   0x1000,
+model,    data, spiffs,  0x10000,  0x100000,
+ota_0,    app,  ota_0,   0x110000, 0x700000,
+ota_1,    app,  ota_1,   0x810000, 0x700000,
+# [COREDUMP-0916] 尾部追加 (S05:189 动作链 safe→coredump→reset 的 S4 前置):
+# 所有现有分区偏移不变 → OTA/otadata/NVS 零影响; 老表设备跑新固件优雅降级。
+# [COREDUMP-0921] 0x4000→0x20000 (128K): 0917 记档 16KB 存不下 (err=257),
+# SUPV-INJECT 实弹复现; 定容核算: USE_STACK_SIZE=y 按完整分配栈抓取, 17 任务
+# 栈合计 ~59KB (h500 自建 36K + 系统 23K) + ELF 开销 ~15KB ≈ 75KB → 64K 仍不足,
+# 128K 留 ~1.7x 余量。0xF10000+128K=0xF30000, 尾部余 832KB; 老表降级无害。
+coredump, data, coredump, 0xF10000, 0x20000,
